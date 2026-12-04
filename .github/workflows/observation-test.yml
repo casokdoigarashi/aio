@@ -74,7 +74,8 @@ jobs:
           print(f"{'質問':5} {'エンジン':16} {'試行':4} {'出現':6} {'位置':12} 順位")
           for (qid, engine), items in sorted(rows.items()):
               hits = sum(1 for i in items if i.get("brand_mentioned"))
-              best = max(items, key=lambda i: {"none":0,"cited_only":1,"listed":2,"featured":3}[i["mention_position"]])
+              order = {"no_answer":-1,"none":0,"cited_only":1,"listed":2,"featured":3}
+              best = max(items, key=lambda i: order.get(i["mention_position"], 0))
               ranks = [i["rank"] for i in items if i.get("rank")]
               rank = f"{min(ranks)}/{best.get('rank_total')}" if ranks else "-"
               print(f"{qid:5} {engine:16} {len(items):4} {hits}/{len(items):4} {best['mention_position']:12} {rank}")
