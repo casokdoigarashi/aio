@@ -94,9 +94,13 @@ def main() -> None:
                 round(sum(ranks) / len(ranks), 1) if ranks else "",
             ])
 
-        # 引用元ドメイン。1つの質問で同じドメインが何度出ても1と数える
+        # 引用元ドメイン。1つの質問で同じドメインが何度出ても1と数える。
+        # 指名クエリとそれ以外は引用元の顔ぶれが大きく違うので分けて集計する
+        # （指名では自社サイトが読まれるが、カテゴリでは比較サイトしか読まれない）。
         seen: set[tuple] = set()
         for entry in obs["queries"]:
+            intent = queries.get(entry["query_id"], {}).get("intent", "")
+            scope = "指名" if "指名" in intent else "ブランド名なし"
             for url in entry.get("cited_sources") or []:
                 d = domain_of(url)
                 if not d:
@@ -105,7 +109,7 @@ def main() -> None:
                 if key in seen:
                     continue
                 seen.add(key)
-                citations[(date, entry["engine"], d)] += 1
+                citations[(date, entry["engine"], d, scope)] += 1
 
         # noteが引用された質問の数。分母は聞き返しを除いた観測できた質問
         per_engine_total: dict[str, set] = defaultdict(set)
@@ -134,9 +138,9 @@ def main() -> None:
           weekly)
 
     write("citations.csv",
-          ["date", "engine", "domain", "domain_class", "query_count"],
-          [[d, e, dom, classify(dom, config), n]
-           for (d, e, dom), n in sorted(citations.items())])
+          ["date", "engine", "domain", "domain_class", "query_scope", "query_count"],
+          [[d, e, dom, classify(dom, config), scope, n]
+           for (d, e, dom, scope), n in sorted(citations.items())])
 
     write("note_citations.csv",
           ["date", "engine", "queries_cited", "queries_observed"],
