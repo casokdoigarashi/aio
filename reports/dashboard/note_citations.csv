@@ -81,3 +81,7 @@ date,engine,queries_cited,queries_observed
 2026-11-24,google_ai_mode,0,30
 2026-12-01,gemini,7,24
 2026-12-01,google_ai_mode,0,27
+2026-12-08,chatgpt,5,28
+2026-12-08,claude,1,30
+2026-12-08,gemini,11,30
+2026-12-08,google_ai_mode,0,30
