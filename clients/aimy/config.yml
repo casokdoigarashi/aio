@@ -222,6 +222,13 @@ engines:
 note:
   username: tsukamoto_note
 
+# Claudeはバッチで投げる（トークン代が半額。結果は通常1時間以内に返る）。
+# 同じモデルに同じ質問をするだけなので、測定結果には影響しない。
+# 他のエンジンを回している間に処理されるため、待ち時間も増えない。
+# 止めるときは false にする（従来どおり1件ずつ聞く）。
+batch:
+  claude: true
+
 models:
   claude: claude-opus-5
   chatgpt: gpt-5

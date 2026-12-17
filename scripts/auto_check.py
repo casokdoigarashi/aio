@@ -140,7 +140,16 @@ def check_gemini(query: str, api_key: str) -> dict:
         c.get("web", {}).get("title") or c.get("web", {}).get("uri", "")
         for c in chunks
     ]
-    return {"text": text, "citations": citations}
+    meta = data.get("usageMetadata", {}) or {}
+    queries = candidate.get("groundingMetadata", {}).get("webSearchQueries", []) or []
+    usage = {
+        "model": model,
+        "input_tokens": meta.get("promptTokenCount", 0) or 0,
+        "output_tokens": (meta.get("candidatesTokenCount", 0) or 0)
+                         + (meta.get("thoughtsTokenCount", 0) or 0),
+        "searches": len(queries),
+    }
+    return {"text": text, "citations": citations, "usage": usage}
 
 
 def check_serpapi(query: str, api_key: str, own_domains: list[str]) -> dict:
@@ -196,27 +205,66 @@ def _flatten_text_blocks(blocks: list) -> list[str]:
     return out
 
 
-def check_claude(query: str, api_key: str, model: str = "claude-opus-5") -> dict:
-    """Claude（web searchツール有効）の回答と引用元を取得する。
+# Claudeの1リクエストの中身。同期実行とバッチで同じものを使う
+# （呼び方で回答が変わらないように、組み立てを1か所にまとめる）。
+CLAUDE_TOOLS = [{"type": "web_search_20260209", "name": "web_search"}]
 
-    実際のユーザーがClaudeに質問したときに近い回答を観測する。
-    """
-    import anthropic
 
-    client = anthropic.Anthropic(api_key=api_key)
-    response = client.messages.create(
-        model=model,
-        max_tokens=16000,
-        # 検索して答えるだけの単純なタスクなので効ort低めでコストを抑える
-        output_config={"effort": "low"},
-        tools=[{"type": "web_search_20260209", "name": "web_search"}],
-        messages=[{"role": "user", "content": query}],
-    )
-    if response.stop_reason == "refusal":
-        raise RuntimeError(f"Claudeが回答を拒否しました: {response.stop_details}")
+def claude_params(query: str, model: str) -> dict:
+    return {
+        "model": model,
+        "max_tokens": 16000,
+        # 検索して答えるだけの単純なタスクなので effort 低めでコストを抑える
+        "output_config": {"effort": "low"},
+        "tools": CLAUDE_TOOLS,
+        "messages": [{"role": "user", "content": query}],
+    }
 
+
+# 料金（USD / 100万トークン）。見積もり表示用で、請求額そのものではない。
+# 2026-11 時点の公表値。Web検索は1,000回あたり$10で、バッチ割引の対象外。
+CLAUDE_PRICES = {
+    "claude-opus-5":   (5.00, 25.00),
+    "claude-opus-5-5": (4.00, 20.00),
+    "claude-sonnet-5-5": (2.00, 10.00),
+    "claude-haiku-5-5":  (0.10, 0.50),
+}
+CLAUDE_SEARCH_USD = 0.01
+
+
+def _add_usage(total: dict, usage) -> None:
+    """Anthropic の usage を合算する（pause_turn で複数回に分かれた分も足す）。"""
+    if usage is None:
+        return
+    total["input_tokens"] += getattr(usage, "input_tokens", 0) or 0
+    total["output_tokens"] += getattr(usage, "output_tokens", 0) or 0
+    total["cache_read_tokens"] += getattr(usage, "cache_read_input_tokens", 0) or 0
+    total["cache_write_tokens"] += getattr(usage, "cache_creation_input_tokens", 0) or 0
+    stu = getattr(usage, "server_tool_use", None)
+    total["searches"] += (getattr(stu, "web_search_requests", 0) or 0) if stu else 0
+
+
+def claude_cost(usage: dict, model: str, batch: bool) -> float | None:
+    price = CLAUDE_PRICES.get(model)
+    if not price:
+        return None
+    pin, pout = price
+    tokens = (
+        usage["input_tokens"] * pin
+        + usage["output_tokens"] * pout
+        # キャッシュ読み込みは入力単価の約0.1倍、書き込みは1.25倍
+        + usage["cache_read_tokens"] * pin * 0.1
+        + usage["cache_write_tokens"] * pin * 1.25
+    ) / 1_000_000
+    if batch:
+        tokens *= 0.5  # バッチはトークン代が半額
+    return round(tokens + usage["searches"] * CLAUDE_SEARCH_USD, 4)
+
+
+def parse_claude(contents: list, usage: dict, model: str, batch: bool) -> dict:
+    """Claudeの応答ブロック（複数回分をつないだもの）から回答と引用元を取り出す。"""
     texts, citations = [], []
-    for block in response.content:
+    for block in contents:
         if block.type == "text":
             texts.append(block.text)
         elif block.type == "web_search_tool_result":
@@ -226,7 +274,120 @@ def check_claude(query: str, api_key: str, model: str = "claude-opus-5") -> dict
                 citations.extend(
                     _domain(r.url) for r in results if getattr(r, "url", None)
                 )
-    return {"text": "\n".join(texts), "citations": citations}
+    usage = dict(usage, model=model, batch=batch, cost_usd=claude_cost(usage, model, batch))
+    return {"text": "\n".join(texts), "citations": citations, "usage": usage}
+
+
+def _new_usage() -> dict:
+    return {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+            "cache_write_tokens": 0, "searches": 0}
+
+
+def resume_claude(client, params: dict, response, usage: dict, contents: list):
+    """pause_turn で止まった応答を、止まったところから続ける。
+
+    Web検索はサーバー側でループしていて、回数の上限に達すると pause_turn で
+    いったん返ってくる。そのまま読むと回答が途中で切れるので、応答を
+    assistant として足して同じリクエストを送り直す（最大5回）。
+    """
+    messages = list(params["messages"])
+    container = getattr(response, "container", None)
+    for _ in range(5):
+        if response.stop_reason != "pause_turn":
+            break
+        messages.append({"role": "assistant", "content": response.content})
+        extra = {"container": container.id} if container else {}
+        response = client.messages.create(**dict(params, messages=messages), **extra)
+        container = getattr(response, "container", None) or container
+        _add_usage(usage, response.usage)
+        contents.extend(response.content)
+    if response.stop_reason == "pause_turn":
+        raise RuntimeError("Claudeの検索が5回再開しても終わりませんでした")
+    return response
+
+
+def check_claude(query: str, api_key: str, model: str = "claude-opus-5") -> dict:
+    """Claude（web searchツール有効）の回答と引用元を取得する。
+
+    実際のユーザーがClaudeに質問したときに近い回答を観測する。
+    """
+    import anthropic
+
+    client = anthropic.Anthropic(api_key=api_key)
+    params = claude_params(query, model)
+    response = client.messages.create(**params)
+    usage = _new_usage()
+    _add_usage(usage, response.usage)
+    contents = list(response.content)
+    response = resume_claude(client, params, response, usage, contents)
+    if response.stop_reason == "refusal":
+        raise RuntimeError(f"Claudeが回答を拒否しました: {response.stop_details}")
+    return parse_claude(contents, usage, model, batch=False)
+
+
+def submit_claude_batch(jobs: list[tuple], api_key: str, model: str):
+    """Claudeの全リクエストを1つのバッチにして投げる。
+
+    jobs は (custom_id, 質問文) の並び。バッチはトークン代が半額になる代わりに
+    結果が非同期で返る（通常1時間以内、最長24時間）。週1回の観測は急がないので、
+    他のエンジンを回している間に処理させれば待ち時間も増えない。
+    """
+    import anthropic
+    from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
+    from anthropic.types.messages.batch_create_params import Request
+
+    client = anthropic.Anthropic(api_key=api_key)
+    batch = client.messages.batches.create(requests=[
+        Request(custom_id=cid, params=MessageCreateParamsNonStreaming(**claude_params(q, model)))
+        for cid, q in jobs
+    ])
+    return client, batch.id
+
+
+def collect_claude_batch(client, batch_id: str, jobs: list[tuple], model: str,
+                         deadline: float) -> tuple[dict, dict]:
+    """バッチの完了を待ち、custom_id ごとの結果と失敗理由を返す。
+
+    締め切りまでに終わらなければ、取れた分だけで返す（バッチ自体は消さない。
+    結果は29日間残るので、あとから取り直せる）。
+    """
+    while True:
+        batch = client.messages.batches.retrieve(batch_id)
+        if batch.processing_status == "ended":
+            break
+        if time.time() > deadline:
+            print(f"  ClaudeのバッチがGitHub Actionsの制限時間内に終わりませんでした: {batch_id}")
+            return {}, {cid: "バッチが時間内に終わらなかった" for cid, _ in jobs}
+        rc = batch.request_counts
+        print(f"  Claudeのバッチ処理中: 完了{rc.succeeded + rc.errored}件 / 処理中{rc.processing}件")
+        time.sleep(60)
+
+    queries = dict(jobs)
+    results: dict[str, dict] = {}
+    failures: dict[str, str] = {}
+    for item in client.messages.batches.results(batch_id):
+        cid, r = item.custom_id, item.result
+        if r.type == "succeeded":
+            msg = r.message
+            usage = _new_usage()
+            _add_usage(usage, msg.usage)
+            contents = list(msg.content)
+            try:
+                if msg.stop_reason == "pause_turn":
+                    # バッチ内では続きを頼めないので、ここだけ通常のAPIで再開する
+                    params = claude_params(queries[cid], model)
+                    msg = resume_claude(client, params, msg, usage, contents)
+                if msg.stop_reason == "refusal":
+                    raise RuntimeError(f"Claudeが回答を拒否しました: {msg.stop_details}")
+            except Exception as exc:  # 1件の失敗で全体を止めない
+                failures[cid] = str(exc)
+                continue
+            results[cid] = parse_claude(contents, usage, model, batch=True)
+        elif r.type == "errored":
+            failures[cid] = f"{r.error.error.type}: {r.error.error.message}"
+        else:  # canceled / expired
+            failures[cid] = r.type
+    return results, failures
 
 
 def check_chatgpt(query: str, api_key: str, model: str = "gpt-5") -> dict:
@@ -240,12 +401,22 @@ def check_chatgpt(query: str, api_key: str, model: str = "gpt-5") -> dict:
         input=query,
     )
     citations = []
+    searches = 0
     for item in response.output:
+        if getattr(item, "type", "") == "web_search_call":
+            searches += 1
         for content in getattr(item, "content", None) or []:
             for ann in getattr(content, "annotations", None) or []:
                 if getattr(ann, "type", "") == "url_citation" and getattr(ann, "url", None):
                     citations.append(_domain(ann.url))
-    return {"text": response.output_text, "citations": citations}
+    u = getattr(response, "usage", None)
+    usage = {
+        "model": model,
+        "input_tokens": getattr(u, "input_tokens", 0) or 0,
+        "output_tokens": getattr(u, "output_tokens", 0) or 0,
+        "searches": searches,
+    }
+    return {"text": response.output_text, "citations": citations, "usage": usage}
 
 
 def _dedupe_lines(text: str) -> str:
@@ -294,7 +465,8 @@ def check_google_ai_mode(query: str, api_key: str) -> dict:
     citations = [
         _domain(r["link"]) for r in data.get("references", []) if r.get("link")
     ]
-    return {"text": text, "citations": citations}
+    # SerpApiは1回の呼び出しで1検索を消費する（無料枠は月250検索）
+    return {"text": text, "citations": citations, "usage": {"searches": 1}}
 
 
 def query_text_for(query_cfg: dict, engine: str) -> str:
@@ -349,6 +521,9 @@ def evaluate(
     }
     if raw.get("organic_rank") is not None:
         entry["organic_rank"] = raw["organic_rank"]
+    # どのエンジンでいくら使ったかを後から集計できるように、使用量を残す
+    if raw.get("usage"):
+        entry["usage"] = raw["usage"]
     return entry
 
 
@@ -418,6 +593,35 @@ def parse_args(argv: list[str]) -> tuple[str, set[str]]:
             sys.exit(2)
         i += 1
     return date or datetime.date.today().isoformat(), only
+
+
+START_TIME = time.time()
+
+
+def print_usage_summary(entries: list[dict]) -> None:
+    """エンジンごとの使用量を出す。どこでお金がかかっているかを毎回見えるようにする。"""
+    total: dict[str, dict] = {}
+    for e in entries:
+        u = e.get("usage")
+        if not u:
+            continue
+        t = total.setdefault(e["engine"], {"calls": 0, "input_tokens": 0, "output_tokens": 0,
+                                            "searches": 0, "cost_usd": 0.0, "priced": True})
+        t["calls"] += 1
+        t["input_tokens"] += u.get("input_tokens", 0) or 0
+        t["output_tokens"] += u.get("output_tokens", 0) or 0
+        t["searches"] += u.get("searches", 0) or 0
+        if u.get("cost_usd") is None:
+            t["priced"] = False
+        else:
+            t["cost_usd"] += u["cost_usd"]
+    if not total:
+        return
+    print("=== 使用量（この実行）===")
+    for engine, t in total.items():
+        cost = f"  約${t['cost_usd']:.2f}" if t["priced"] and t["cost_usd"] else ""
+        print(f"  {engine:16} {t['calls']:3}回  入力 {t['input_tokens']:>9,}  "
+              f"出力 {t['output_tokens']:>7,}  検索 {t['searches']:>4}回{cost}")
 
 
 def main() -> None:
@@ -523,11 +727,39 @@ def main() -> None:
 
     entries = []
     reasons: dict[str, set[str]] = {}  # エンジンごとの失敗理由
+
+    # Claudeはバッチで投げる（トークン代が半額）。config.yml の batch.claude で切り替え。
+    # 他のエンジンを回している間にAnthropic側で処理されるので、待ち時間は増えない。
+    claude_model = models.get("claude", "claude-opus-5")
+    # 動作確認用の部分実行（--queries）は早く結果が見たいので、バッチを使わない
+    use_batch = (bool((config.get("batch") or {}).get("claude")) and "claude" in active
+                 and not only_ids)
+    batch_jobs: list[tuple] = []
+    batch_meta: dict[str, tuple] = {}
+    batch_handle = None
+    if use_batch:
+        for q in plans["claude"]:
+            asked = query_text_for(q, "claude")
+            for trial in range(1, trials_for("claude") + 1):
+                cid = f"{q['id']}-t{trial}"
+                batch_jobs.append((cid, asked))
+                batch_meta[cid] = (q, trial, asked)
+        if batch_jobs:
+            try:
+                batch_handle = submit_claude_batch(batch_jobs, active["claude"], claude_model)
+                print(f"Claude: {len(batch_jobs)}件をバッチで投入しました（{batch_handle[1]}）")
+            except Exception as exc:
+                # バッチが使えなければ、従来どおり1件ずつ聞く
+                print(f"Claudeのバッチ投入に失敗したため、1件ずつ実行します: {exc}")
+                use_batch = False
+
     for qi, query_cfg in enumerate(queries, start=1):
         print(f"=== {qi}/{len(queries)} {query_cfg['id']} ({time.strftime('%H:%M:%S')})")
         for engine, key in active.items():
             if query_cfg["id"] not in {q["id"] for q in plans[engine]}:
                 continue
+            if engine == "claude" and use_batch:
+                continue  # バッチで投げ済み。結果はループのあとで回収する
             # エンジンごとに聞き方を変える。ChatGPTは短いキーワードだと
             # 候補を挙げずに聞き返すため、文章で聞く必要がある。
             query = query_text_for(query_cfg, engine)
@@ -567,6 +799,27 @@ def main() -> None:
         # ジョブを止めたり落ちたりした時点で、それまでのAPI費用が丸ごと無駄になる。
         if entries:
             save(entries)
+
+    if use_batch and batch_handle:
+        client, batch_id = batch_handle
+        # GitHub Actions のジョブ上限（6時間）に余裕を残して打ち切る
+        deadline = START_TIME + float(os.getenv("AIO_BATCH_DEADLINE_SEC", 5 * 3600))
+        print(f"=== Claudeのバッチを回収します ({time.strftime('%H:%M:%S')})")
+        results, failures = collect_claude_batch(client, batch_id, batch_jobs, claude_model, deadline)
+        for cid, (q, trial, asked) in batch_meta.items():
+            if cid in results:
+                entry = evaluate(q, "claude", results[cid], config, trial=trial, asked=asked)
+                mark = "言及あり" if entry["brand_mentioned"] else "言及なし"
+                print(f"[claude] {asked} -> {mark} ({entry['mention_position']})")
+                entries.append(entry)
+            else:
+                why = failures.get(cid, "結果なし")
+                print(f"[claude] {asked} -> エラー: {why}")
+                reasons.setdefault("claude", set()).add(failure_reason(why))
+        if entries:
+            save(entries)
+
+    print_usage_summary(entries)
 
     if not entries:
         print("観測結果が1件も取得できませんでした。")
