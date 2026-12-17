@@ -390,7 +390,7 @@ def collect_claude_batch(client, batch_id: str, jobs: list[tuple], model: str,
     return results, failures
 
 
-def check_chatgpt(query: str, api_key: str, model: str = "gpt-5") -> dict:
+def check_chatgpt(query: str, api_key: str, model: str = "gpt-6.2-sol") -> dict:
     """ChatGPT（web searchツール有効）の回答と引用元を取得する。"""
     from openai import OpenAI
 
@@ -772,7 +772,7 @@ def main() -> None:
                     elif engine == "claude":
                         raw = check_claude(query, key, models.get("claude", "claude-opus-5"))
                     elif engine == "chatgpt":
-                        raw = check_chatgpt(query, key, models.get("chatgpt", "gpt-5"))
+                        raw = check_chatgpt(query, key, models.get("chatgpt", "gpt-6.2-sol"))
                     elif engine == "perplexity":
                         raw = check_perplexity(query, key)
                     elif engine == "gemini":

@@ -231,7 +231,10 @@ batch:
 
 models:
   claude: claude-opus-5
-  chatgpt: gpt-5
+  # gpt-5 は2026-12-11に廃止された（12/15の観測は全件404）。
+  # OpenAIが後継として指定している gpt-6.2-sol に移した。
+  # モデルが変わったので、ChatGPTの列は12/8以前と直接は比べられない。
+  chatgpt: gpt-6.2-sol
 
 trials:
   default: 3
